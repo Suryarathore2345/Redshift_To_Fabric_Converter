@@ -95,6 +95,12 @@ def transform_view(ir: ViewIR, source_sql: str = "", schema_mode: str = "dynamic
         ("CONVERT_TIMEZONE",          _transform_convert_timezone),
         # ── String functions
         ("INITCAP_TO_UPPER",          _transform_initcap),
+        ("SPLIT_PART_TO_CHARINDEX",   _transform_split_part),
+        ("TO_CHAR_TO_FORMAT",         _transform_to_char),
+        ("NVL2_TO_CASE",              _transform_nvl2),
+        # ── Date functions
+        ("ADD_MONTHS_TO_DATEADD",     _transform_add_months),
+        ("LAST_DAY_TO_EOMONTH",       _transform_last_day),
         # ── Aggregation
         ("LISTAGG_TO_STRING_AGG",     _transform_listagg),
         ("DECODE_TO_CASE",            _transform_decode),
@@ -728,10 +734,12 @@ def _transform_listagg(sql: str) -> tuple[str, list[ConversionWarning]]:
 
 def _transform_decode(sql: str) -> tuple[str, list[ConversionWarning]]:
     """
-    DECODE(expr, val1, result1, val2, result2, default) → CASE WHEN ... END
+    DECODE(expr, val1, result1, val2, result2, ..., default)
+    → CASE expr WHEN val1 THEN result1 WHEN val2 THEN result2 ... ELSE default END
 
-    This is a best-effort transformation. Complex nested DECODE calls
-    are flagged for manual review.
+    Handles any number of value/result pairs with an optional default at the end.
+    NULL comparisons in DECODE use equality semantics (NULL = NULL is TRUE),
+    which differs from CASE WHEN — flagged in the warning.
     """
     warnings: list[ConversionWarning] = []
     result = sql
@@ -739,25 +747,101 @@ def _transform_decode(sql: str) -> tuple[str, list[ConversionWarning]]:
     if not re.search(r'\bDECODE\s*\(', sql, re.IGNORECASE):
         return sql, warnings
 
-    # We can't reliably parse nested DECODE without a full AST.
-    # Flag for review and leave the call in place with a comment.
-    warnings.append(ConversionWarning(
-        level=WarningLevel.WARNING,
-        code="DECODE_FUNCTION",
-        message=(
-            "DECODE() detected. Automatic conversion attempted but may be incomplete. "
-            "Pattern: DECODE(expr,v1,r1,...,default) → CASE expr WHEN v1 THEN r1 ... ELSE default END."
-        ),
-        suggestion="Review all DECODE() conversions — NULL equality semantics differ from CASE WHEN.",
-    ))
+    decode_re = re.compile(r'\bDECODE\s*\(', re.IGNORECASE)
+    out = []
+    last = 0
+    converted = 0
 
-    # Simple 2-arg DECODE(expr, v, r, default) pattern
-    def _decode_repl(m: re.Match) -> str:
-        # We can't reliably extract args here without a proper parser
-        # Return a comment indicating manual review needed
-        return m.group(0) + " /* MANUAL REVIEW: convert to CASE WHEN */"
+    for m in decode_re.finditer(result):
+        out.append(result[last:m.start()])
+        paren_start = m.end()
+        depth = 0
+        i = paren_start
+        while i < len(result):
+            ch = result[i]
+            if ch in ("'", '"'):
+                quote = ch; i += 1
+                while i < len(result) and result[i] != quote:
+                    i += 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        args_str = result[paren_start:i]
+        last = i + 1
 
-    result = re.sub(r'\bDECODE\s*\(', lambda m: 'DECODE(', result, flags=re.IGNORECASE)
+        # Parse args
+        parts = []
+        current_chars = []
+        depth2 = 0
+        in_quote = False
+        q_char = None
+        for ch in args_str:
+            if not in_quote and ch in ("'", '"'):
+                in_quote = True; q_char = ch; current_chars.append(ch)
+            elif in_quote and ch == q_char:
+                in_quote = False; current_chars.append(ch)
+            elif not in_quote and ch == '(':
+                depth2 += 1; current_chars.append(ch)
+            elif not in_quote and ch == ')':
+                depth2 -= 1; current_chars.append(ch)
+            elif not in_quote and ch == ',' and depth2 == 0:
+                parts.append(''.join(current_chars).strip())
+                current_chars = []
+            else:
+                current_chars.append(ch)
+        if current_chars:
+            parts.append(''.join(current_chars).strip())
+
+        if len(parts) < 3:
+            out.append(f"DECODE({args_str}) /* MANUAL REVIEW: too few args */")
+            continue
+
+        expr = parts[0]
+        remaining = parts[1:]
+
+        # Build CASE expression
+        case_parts = [f"CASE {expr}"]
+        idx = 0
+        while idx + 1 < len(remaining):
+            val = remaining[idx]
+            res = remaining[idx + 1]
+            # Handle NULL comparison — DECODE treats NULL = NULL as TRUE
+            if val.upper().strip() == 'NULL':
+                case_parts.append(f"    WHEN NULL THEN {res}  /* ⚠ DECODE NULL equality — verify CASE WHEN NULL THEN semantics */")
+            else:
+                case_parts.append(f"    WHEN {val} THEN {res}")
+            idx += 2
+
+        if idx < len(remaining):
+            # Odd remaining arg = default
+            case_parts.append(f"    ELSE {remaining[idx]}")
+
+        case_parts.append("END")
+        tsql = "\n".join(case_parts)
+        out.append(tsql)
+        converted += 1
+
+    out.append(result[last:])
+    result = ''.join(out)
+
+    if converted > 0:
+        warnings.append(ConversionWarning(
+            level=WarningLevel.WARNING,
+            code="DECODE_CONVERTED",
+            message=(
+                f"DECODE() converted to CASE WHEN expression ({converted} occurrence(s)). "
+                "Note: DECODE treats NULL = NULL as TRUE; CASE WHEN NULL does not match NULL. "
+                "NULL search values are flagged inline."
+            ),
+            suggestion=(
+                "If DECODE searches for NULL values, replace 'WHEN NULL THEN' with "
+                "'WHEN expr IS NULL THEN' in the generated CASE expression."
+            ),
+        ))
 
     return result, warnings
 
@@ -1149,10 +1233,11 @@ def _transform_pipe_concat(sql: str) -> tuple[str, list[ConversionWarning]]:
 
 def _transform_initcap(sql: str) -> tuple[str, list[ConversionWarning]]:
     """
-    INITCAP(expr) → UPPER(expr) /* ⚠ INITCAP not supported in Fabric — replaced with UPPER */
+    INITCAP(expr) → UPPER(expr)
 
     INITCAP (title-case) has no native equivalent in Fabric Warehouse T-SQL.
-    UPPER is the closest safe substitute; annotate for human review.
+    UPPER is the closest safe substitute; a warning is added to the header block.
+    No inline comment is inserted into the SQL body to keep output clean.
     """
     warnings: list[ConversionWarning] = []
     result = sql
@@ -1162,7 +1247,7 @@ def _transform_initcap(sql: str) -> tuple[str, list[ConversionWarning]]:
 
     result = re.sub(
         r"\bINITCAP\s*\(",
-        "UPPER( /* ⚠ INITCAP not supported in Fabric — replaced with UPPER */",
+        "UPPER(",
         result, flags=re.IGNORECASE
     )
 
@@ -1177,6 +1262,492 @@ def _transform_initcap(sql: str) -> tuple[str, list[ConversionWarning]]:
             "If Title Case is required, implement a user-defined scalar function "
             "or handle capitalisation in the application/reporting layer."
         ),
+    ))
+
+    return result, warnings
+
+
+def _transform_split_part(sql: str) -> tuple[str, list[ConversionWarning]]:
+    """
+    SPLIT_PART(string, delimiter, part) → no native T-SQL equivalent.
+
+    Converts to a STRING_SPLIT-based expression where possible, or flags for manual review.
+    For the common 2-part case SPLIT_PART(col, 'delim', 2) → common patterns are handled.
+    For all cases, a warning is emitted and a best-effort rewrite is attempted.
+
+    Best-effort rewrite for SPLIT_PART(expr, 'delim', N):
+      N=1 → LEFT(expr, CHARINDEX('delim', expr + 'delim') - 1)
+      N=2 → SUBSTRING(expr,
+                      CHARINDEX('delim', expr) + LEN('delim'),
+                      CHARINDEX('delim', expr + 'delim', CHARINDEX('delim', expr) + 1) -
+                      CHARINDEX('delim', expr) - LEN('delim'))
+    """
+    warnings: list[ConversionWarning] = []
+    result = sql
+
+    if not re.search(r"\bSPLIT_PART\s*\(", result, re.IGNORECASE):
+        return result, warnings
+
+    warnings.append(ConversionWarning(
+        level=WarningLevel.WARNING,
+        code="SPLIT_PART_UNSUPPORTED",
+        message=(
+            "SPLIT_PART() is not natively supported in Fabric Warehouse T-SQL. "
+            "Replaced with CHARINDEX/SUBSTRING equivalent where possible."
+        ),
+        suggestion=(
+            "For complex cases, create a user-defined scalar function. "
+            "Pattern: SPLIT_PART(str, delim, N) → CHARINDEX/SUBSTRING expression."
+        ),
+    ))
+
+    def _split_part_repl(m: re.Match) -> str:
+        """Extract args from SPLIT_PART( ... ) and produce T-SQL equivalent."""
+        start_after_paren = m.end()
+        # Find matching closing paren
+        depth = 0
+        i = start_after_paren
+        s = result
+        args_chars = []
+        while i < len(s):
+            ch = s[i]
+            if ch in ("'", '"'):
+                quote = ch; i += 1
+                while i < len(s) and s[i] != quote:
+                    args_chars.append(s[i]); i += 1
+                args_chars.append(quote)
+            elif ch == '(':
+                depth += 1; args_chars.append(ch)
+            elif ch == ')':
+                if depth == 0:
+                    break
+                depth -= 1; args_chars.append(ch)
+            else:
+                args_chars.append(ch)
+            i += 1
+
+        args_str = ''.join(args_chars).strip()
+        # Split on top-level commas
+        parts = []
+        current = []
+        depth2 = 0
+        for ch in args_str:
+            if ch == '(':
+                depth2 += 1; current.append(ch)
+            elif ch == ')':
+                depth2 -= 1; current.append(ch)
+            elif ch == ',' and depth2 == 0:
+                parts.append(''.join(current).strip())
+                current = []
+            else:
+                current.append(ch)
+        if current:
+            parts.append(''.join(current).strip())
+
+        if len(parts) != 3:
+            return m.group(0) + f" /* MANUAL REVIEW: SPLIT_PART({args_str}) */"
+
+        expr, delim, part_num = parts
+        try:
+            n = int(part_num.strip())
+        except ValueError:
+            return m.group(0) + " /* MANUAL REVIEW: SPLIT_PART with non-literal part number */"
+
+        # Emit the end position including the closing paren
+        # We need to include everything up to and including i in the replacement
+        # but regex sub only replaces m.group(0), so we return a modified string approach
+        # Since we're inside re.sub we can only return replacement for the match
+        # The match is only "SPLIT_PART(" — we need to handle the closing paren separately
+        # Better approach: replace the full "SPLIT_PART(...)" call
+        if n == 1:
+            tsql = f"LEFT({expr}, CHARINDEX({delim}, {expr} + {delim}) - 1)"
+        elif n == 2:
+            tsql = (
+                f"SUBSTRING({expr}, "
+                f"CHARINDEX({delim}, {expr}) + LEN({delim}), "
+                f"CASE WHEN CHARINDEX({delim}, {expr}, CHARINDEX({delim}, {expr}) + 1) > 0 "
+                f"THEN CHARINDEX({delim}, {expr}, CHARINDEX({delim}, {expr}) + 1) - "
+                f"CHARINDEX({delim}, {expr}) - LEN({delim}) "
+                f"ELSE LEN({expr}) END)"
+            )
+        else:
+            tsql = (
+                f"/* MANUAL REVIEW: SPLIT_PART({expr}, {delim}, {n}) — "
+                f"no simple T-SQL equivalent for part > 2 */ NULL"
+            )
+
+        # We return the replacement for "SPLIT_PART(" only; caller must consume rest
+        # Since we can't cleanly do this with re.sub for the full call,
+        # mark the function name and note the args remain
+        return tsql + result[i+1:i+1]  # this won't work well — use alternative
+
+    # Alternative approach: use a manual find-and-replace loop
+    split_re = re.compile(r"\bSPLIT_PART\s*\(", re.IGNORECASE)
+    out = []
+    last = 0
+    for m in split_re.finditer(result):
+        out.append(result[last:m.start()])
+        # find end of this SPLIT_PART(...) call
+        paren_start = m.end()
+        depth = 0
+        i = paren_start
+        while i < len(result):
+            ch = result[i]
+            if ch in ("'", '"'):
+                quote = ch; i += 1
+                while i < len(result) and result[i] != quote:
+                    i += 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        # result[paren_start:i] is the args content, result[i] is ')'
+        args_str = result[paren_start:i]
+        last = i + 1  # skip the closing )
+
+        # Parse args
+        parts = []
+        current_chars = []
+        depth2 = 0
+        in_quote = False
+        q_char = None
+        for ch in args_str:
+            if not in_quote and ch in ("'", '"'):
+                in_quote = True; q_char = ch; current_chars.append(ch)
+            elif in_quote and ch == q_char:
+                in_quote = False; current_chars.append(ch)
+            elif not in_quote and ch == '(':
+                depth2 += 1; current_chars.append(ch)
+            elif not in_quote and ch == ')':
+                depth2 -= 1; current_chars.append(ch)
+            elif not in_quote and ch == ',' and depth2 == 0:
+                parts.append(''.join(current_chars).strip())
+                current_chars = []
+            else:
+                current_chars.append(ch)
+        if current_chars:
+            parts.append(''.join(current_chars).strip())
+
+        if len(parts) == 3:
+            expr, delim, part_num_str = parts
+            try:
+                n = int(part_num_str.strip())
+                if n == 1:
+                    tsql = f"LEFT({expr}, CHARINDEX({delim}, {expr} + {delim}) - 1)"
+                elif n == 2:
+                    tsql = (
+                        f"SUBSTRING({expr}, "
+                        f"CHARINDEX({delim}, {expr}) + LEN({delim}), "
+                        f"CASE WHEN CHARINDEX({delim}, {expr}, CHARINDEX({delim}, {expr}) + 1) > 0 "
+                        f"THEN CHARINDEX({delim}, {expr}, CHARINDEX({delim}, {expr}) + 1) - "
+                        f"CHARINDEX({delim}, {expr}) - LEN({delim}) "
+                        f"ELSE LEN({expr}) END)"
+                    )
+                else:
+                    tsql = (
+                        f"/* MANUAL REVIEW: SPLIT_PART({expr}, {delim}, {n}) — "
+                        f"no simple T-SQL equivalent for part > 2 */ NULL"
+                    )
+                out.append(tsql)
+            except ValueError:
+                out.append(f"SPLIT_PART({args_str}) /* MANUAL REVIEW: non-literal part number */")
+        else:
+            out.append(f"SPLIT_PART({args_str}) /* MANUAL REVIEW */")
+
+    out.append(result[last:])
+    result = ''.join(out)
+    return result, warnings
+
+
+def _transform_to_char(sql: str) -> tuple[str, list[ConversionWarning]]:
+    """
+    TO_CHAR(expr, 'format') → FORMAT(expr, 'format') or CONVERT(VARCHAR, expr, style).
+
+    Common mappings:
+      TO_CHAR(date, 'YYYY-MM-DD')  → FORMAT(date, 'yyyy-MM-dd')
+      TO_CHAR(date, 'YYYY')        → FORMAT(date, 'yyyy')
+      TO_CHAR(number, '999')       → FORMAT(number, 'N0') or CONVERT(VARCHAR, number)
+    """
+    warnings: list[ConversionWarning] = []
+    result = sql
+
+    if not re.search(r"\bTO_CHAR\s*\(", result, re.IGNORECASE):
+        return result, warnings
+
+    # Format string mappings from Oracle/Redshift → .NET FORMAT
+    _format_map = {
+        "YYYY-MM-DD": "yyyy-MM-dd",
+        "YYYY-MM-DD HH24:MI:SS": "yyyy-MM-dd HH:mm:ss",
+        "MM/DD/YYYY": "MM/dd/yyyy",
+        "DD/MM/YYYY": "dd/MM/yyyy",
+        "YYYY": "yyyy",
+        "MM": "MM",
+        "DD": "dd",
+        "HH24:MI:SS": "HH:mm:ss",
+        "YYYYMMDD": "yyyyMMdd",
+        "MON": "MMM",
+        "MONTH": "MMMM",
+    }
+
+    def _to_char_repl_fn(m_start: int, args_str: str) -> str:
+        parts = []
+        current_chars = []
+        depth2 = 0
+        in_quote = False
+        q_char = None
+        for ch in args_str:
+            if not in_quote and ch in ("'", '"'):
+                in_quote = True; q_char = ch; current_chars.append(ch)
+            elif in_quote and ch == q_char:
+                in_quote = False; current_chars.append(ch)
+            elif not in_quote and ch == '(':
+                depth2 += 1; current_chars.append(ch)
+            elif not in_quote and ch == ')':
+                depth2 -= 1; current_chars.append(ch)
+            elif not in_quote and ch == ',' and depth2 == 0:
+                parts.append(''.join(current_chars).strip())
+                current_chars = []
+            else:
+                current_chars.append(ch)
+        if current_chars:
+            parts.append(''.join(current_chars).strip())
+
+        if len(parts) == 2:
+            expr, fmt = parts
+            # Strip quotes from format
+            fmt_inner = fmt.strip("'\"")
+            net_fmt = _format_map.get(fmt_inner.upper(), None)
+            if net_fmt:
+                return f"FORMAT({expr}, '{net_fmt}')"
+            else:
+                return f"FORMAT({expr}, {fmt})"
+        elif len(parts) == 1:
+            return f"CONVERT(VARCHAR, {parts[0]})"
+        else:
+            return f"TO_CHAR({args_str}) /* MANUAL REVIEW */"
+
+    to_char_re = re.compile(r"\bTO_CHAR\s*\(", re.IGNORECASE)
+    out = []
+    last = 0
+    for m in to_char_re.finditer(result):
+        out.append(result[last:m.start()])
+        paren_start = m.end()
+        depth = 0
+        i = paren_start
+        while i < len(result):
+            ch = result[i]
+            if ch in ("'", '"'):
+                quote = ch; i += 1
+                while i < len(result) and result[i] != quote:
+                    i += 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        args_str = result[paren_start:i]
+        last = i + 1
+        out.append(_to_char_repl_fn(m.start(), args_str))
+
+    out.append(result[last:])
+    result = ''.join(out)
+
+    if result != sql:
+        warnings.append(ConversionWarning(
+            level=WarningLevel.WARNING,
+            code="TO_CHAR_REPLACED",
+            message=(
+                "TO_CHAR() converted to FORMAT() for Fabric T-SQL. "
+                "Verify format strings — Oracle/Redshift format patterns differ from .NET format strings."
+            ),
+            suggestion="Review each FORMAT() call and confirm the format string produces the expected output.",
+        ))
+
+    return result, warnings
+
+
+def _transform_nvl2(sql: str) -> tuple[str, list[ConversionWarning]]:
+    """
+    NVL2(expr, value_if_not_null, value_if_null)
+    → CASE WHEN expr IS NOT NULL THEN value_if_not_null ELSE value_if_null END
+    """
+    warnings: list[ConversionWarning] = []
+    result = sql
+
+    if not re.search(r"\bNVL2\s*\(", result, re.IGNORECASE):
+        return result, warnings
+
+    nvl2_re = re.compile(r"\bNVL2\s*\(", re.IGNORECASE)
+    out = []
+    last = 0
+    for m in nvl2_re.finditer(result):
+        out.append(result[last:m.start()])
+        paren_start = m.end()
+        depth = 0
+        i = paren_start
+        while i < len(result):
+            ch = result[i]
+            if ch in ("'", '"'):
+                quote = ch; i += 1
+                while i < len(result) and result[i] != quote:
+                    i += 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        args_str = result[paren_start:i]
+        last = i + 1
+
+        # Parse 3 args
+        parts = []
+        current_chars = []
+        depth2 = 0
+        in_quote = False
+        q_char = None
+        for ch in args_str:
+            if not in_quote and ch in ("'", '"'):
+                in_quote = True; q_char = ch; current_chars.append(ch)
+            elif in_quote and ch == q_char:
+                in_quote = False; current_chars.append(ch)
+            elif not in_quote and ch == '(':
+                depth2 += 1; current_chars.append(ch)
+            elif not in_quote and ch == ')':
+                depth2 -= 1; current_chars.append(ch)
+            elif not in_quote and ch == ',' and depth2 == 0:
+                parts.append(''.join(current_chars).strip())
+                current_chars = []
+            else:
+                current_chars.append(ch)
+        if current_chars:
+            parts.append(''.join(current_chars).strip())
+
+        if len(parts) == 3:
+            expr, val_notnull, val_null = parts
+            tsql = f"CASE WHEN {expr} IS NOT NULL THEN {val_notnull} ELSE {val_null} END"
+        else:
+            tsql = f"NVL2({args_str}) /* MANUAL REVIEW */"
+        out.append(tsql)
+
+    out.append(result[last:])
+    result = ''.join(out)
+
+    if result != sql:
+        warnings.append(ConversionWarning(
+            level=WarningLevel.WARNING,
+            code="NVL2_REPLACED",
+            message=(
+                "NVL2() converted to CASE WHEN ... IS NOT NULL THEN ... ELSE ... END. "
+                "NVL2 has no native T-SQL equivalent."
+            ),
+            suggestion="Verify the CASE WHEN replacement preserves the intended NULL-handling logic.",
+        ))
+
+    return result, warnings
+
+
+def _transform_add_months(sql: str) -> tuple[str, list[ConversionWarning]]:
+    """
+    ADD_MONTHS(date_expr, n) → DATEADD(MONTH, n, date_expr)
+    """
+    warnings: list[ConversionWarning] = []
+    result = sql
+
+    if not re.search(r"\bADD_MONTHS\s*\(", result, re.IGNORECASE):
+        return result, warnings
+
+    add_months_re = re.compile(r"\bADD_MONTHS\s*\(", re.IGNORECASE)
+    out = []
+    last = 0
+    for m in add_months_re.finditer(result):
+        out.append(result[last:m.start()])
+        paren_start = m.end()
+        depth = 0
+        i = paren_start
+        while i < len(result):
+            ch = result[i]
+            if ch in ("'", '"'):
+                quote = ch; i += 1
+                while i < len(result) and result[i] != quote:
+                    i += 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        args_str = result[paren_start:i]
+        last = i + 1
+
+        # Split into 2 args
+        parts = []
+        current_chars = []
+        depth2 = 0
+        in_quote = False
+        q_char = None
+        for ch in args_str:
+            if not in_quote and ch in ("'", '"'):
+                in_quote = True; q_char = ch; current_chars.append(ch)
+            elif in_quote and ch == q_char:
+                in_quote = False; current_chars.append(ch)
+            elif not in_quote and ch == '(':
+                depth2 += 1; current_chars.append(ch)
+            elif not in_quote and ch == ')':
+                depth2 -= 1; current_chars.append(ch)
+            elif not in_quote and ch == ',' and depth2 == 0:
+                parts.append(''.join(current_chars).strip())
+                current_chars = []
+            else:
+                current_chars.append(ch)
+        if current_chars:
+            parts.append(''.join(current_chars).strip())
+
+        if len(parts) == 2:
+            date_expr, n = parts
+            tsql = f"DATEADD(MONTH, {n}, {date_expr})"
+        else:
+            tsql = f"ADD_MONTHS({args_str}) /* MANUAL REVIEW */"
+        out.append(tsql)
+
+    out.append(result[last:])
+    result = ''.join(out)
+
+    if result != sql:
+        warnings.append(ConversionWarning(
+            level=WarningLevel.WARNING,
+            code="ADD_MONTHS_REPLACED",
+            message="ADD_MONTHS() converted to DATEADD(MONTH, n, expr) for Fabric T-SQL.",
+            suggestion="Verify DATEADD result matches Redshift ADD_MONTHS behaviour for month-end dates.",
+        ))
+
+    return result, warnings
+
+
+def _transform_last_day(sql: str) -> tuple[str, list[ConversionWarning]]:
+    """
+    LAST_DAY(date_expr) → EOMONTH(date_expr)
+    """
+    warnings: list[ConversionWarning] = []
+    result = sql
+
+    if not re.search(r"\bLAST_DAY\s*\(", result, re.IGNORECASE):
+        return result, warnings
+
+    result = re.sub(r"\bLAST_DAY\s*\(", "EOMONTH(", result, flags=re.IGNORECASE)
+
+    warnings.append(ConversionWarning(
+        level=WarningLevel.WARNING,
+        code="LAST_DAY_REPLACED",
+        message="LAST_DAY() converted to EOMONTH() for Fabric T-SQL.",
+        suggestion="EOMONTH() is the T-SQL equivalent. Verify result type (DATE vs DATETIME2).",
     ))
 
     return result, warnings
