@@ -327,19 +327,41 @@ def _parse_single_column(raw: str) -> Optional[ColumnIR]:
     if def_m:
         default_value = def_m.group(1).strip()
         type_str = type_str[: def_m.start()].strip()
+        # Microsoft Fabric Warehouse does NOT support DEFAULT constraints in CREATE TABLE.
+        # Strip it and emit a warning so users know it was removed.
+        warnings.append(ConversionWarning(
+            level=WarningLevel.WARNING,
+            code="DEFAULT_CONSTRAINT_STRIPPED",
+            message=(
+                f"Column '{col_name}': DEFAULT {default_value!r} removed. "
+                "Microsoft Fabric Warehouse does not support column-level DEFAULT constraints "
+                "in CREATE TABLE statements."
+            ),
+            suggestion=(
+                "Apply default values in your ETL/pipeline layer, or use a stored procedure "
+                "to insert rows with the required defaults."
+            ),
+        ))
+        default_value = None  # Do not emit in output DDL
 
     ident_m = re.search(r"\bIDENTITY\s*\([^)]*\)", type_str, re.IGNORECASE)
     if ident_m:
         is_identity = True
+        # Extract the original seed/increment from the Redshift IDENTITY(seed, increment)
+        ident_args = re.search(r"\bIDENTITY\s*\(([^)]*)\)", type_str, re.IGNORECASE)
+        orig_args = ident_args.group(1).strip() if ident_args else "1,1"
         warnings.append(ConversionWarning(
             level=WarningLevel.WARNING,
             code="IDENTITY_COLUMN",
             message=(
-                f"Column '{col_name}' uses IDENTITY — verify Fabric IDENTITY syntax. "
-                "Fabric supports IDENTITY(seed, increment) on INT / BIGINT columns."
+                f"Column '{col_name}': IDENTITY({orig_args}) → emitted as IDENTITY(1,1). "
+                "Fabric Warehouse supports IDENTITY(seed, increment) on INT/BIGINT columns. "
+                "Verify seed/increment values match Redshift originals if they differ from 1,1."
             ),
-            suggestion="Confirm IDENTITY seed/step values match Redshift originals.",
-            original_fragment=ident_m.group(0),
+            suggestion=(
+                "If your Redshift IDENTITY used a different seed/step, update "
+                "IDENTITY(1,1) in the output DDL accordingly."
+            ),
         ))
         type_str = type_str[: ident_m.start()].strip()
 
