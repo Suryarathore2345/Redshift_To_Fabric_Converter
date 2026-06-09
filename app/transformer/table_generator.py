@@ -81,6 +81,7 @@ _WARNING_LABELS: dict[str, tuple[str, str]] = {
     "UNKNOWN_DATATYPE":         ("⚠",  "UNKNOWN TYPE"),
     # Column-level
     "IDENTITY_COLUMN":          ("⚠",  "VERIFY IDENTITY"),
+    "DEFAULT_CONSTRAINT_STRIPPED": ("ℹ", "DEFAULT STRIPPED"),
     # Table-level
     "INTERLEAVED_SORTKEY":      ("ℹ",  "CLAUSE STRIPPED"),
     # Validator residuals
@@ -96,15 +97,26 @@ _WARNING_LABELS: dict[str, tuple[str, str]] = {
 # ── Public API ────────────────────────────────────────────────────────────────
 
 
-def generate_table(ir: TableIR, source_sql: str = "") -> ConversionResult:
+def generate_table(ir: TableIR, source_sql: str = "", schema_mode: str = "dynamic") -> ConversionResult:
     """
     Convert a TableIR into a Fabric T-SQL CREATE TABLE block
     with inline warning comments on every affected line.
+
+    Args:
+        ir:          Parsed TableIR.
+        source_sql:  Original raw SQL.
+        schema_mode: 'dynamic' = parameterised ${...} placeholders (default),
+                     'hardcoded' = keep original schema names as-is.
     """
     t0 = time.perf_counter()
 
-    schema_placeholder = settings.flyway_schema_placeholder
-    full_name = f"{schema_placeholder}.{ir.name}"
+    # Resolve schema based on mode
+    if schema_mode == "hardcoded":
+        schema_str = ir.schema if ir.schema else "dbo"
+    else:
+        schema_str = settings.flyway_schema_placeholder
+
+    full_name = f"{schema_str}.{ir.name}"
 
     all_warnings: list[ConversionWarning] = list(ir.warnings)
     applied_rules: list[str] = []
@@ -220,12 +232,17 @@ def _render_column(col: ColumnIR, applied_rules: list[str]) -> str:
 
     fabric_type    = col.fabric_type or col.original_type.upper()
     null_clause    = "" if col.is_nullable else " NOT NULL"
-    default_clause = f" DEFAULT {col.default_value}" if col.default_value else ""
+
+    # IDENTITY: emit Fabric-compatible IDENTITY(1,1) syntax
+    identity_clause = " IDENTITY(1,1)" if col.is_identity else ""
+
+    # DEFAULT: NOT emitted — Fabric Warehouse does not support DEFAULT constraints.
+    # The parser already strips default_value and emits a warning for each.
 
     if col.encode:
         applied_rules.append(f"STRIP_ENCODE_{col.encode}")
 
-    return f"{col_name} {fabric_type}{null_clause}{default_clause}"
+    return f"{col_name} {fabric_type}{identity_clause}{null_clause}"
 
 
 def _annotate_column_line(col_def: str, warnings: list[ConversionWarning]) -> str:
