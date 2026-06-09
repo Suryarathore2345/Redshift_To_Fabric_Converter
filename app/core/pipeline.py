@@ -105,7 +105,7 @@ def _process_statement(
     try:
         if stmt.object_type == ObjectType.TABLE:
             ir = parse_table(stmt.raw_sql)
-            result = generate_table(ir, source_sql=stmt.raw_sql)
+            result = generate_table(ir, source_sql=stmt.raw_sql, schema_mode=schema_mode)
 
         elif stmt.object_type == ObjectType.MATERIALIZED_VIEW:
             ir = parse_view(stmt.raw_sql)
