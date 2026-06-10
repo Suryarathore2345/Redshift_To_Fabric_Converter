@@ -46,8 +46,8 @@ Start the server and open `http://localhost:8000` in your browser.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│  ✏️  PASTE SQL              📁  UPLOAD FILE                          │
-│  ──────────────────          ──────────────────────────────────────  │
+│  ✏️  PASTE SQL              📁  UPLOAD FILE                        │
+│  ──────────────────          ────────────────────────────────────── │
 │  [ Paste Redshift DDL... ]  [ Drop .sql / .txt here or browse     ] │
 │                                                                     │
 │  MV TARGET  [ 🏭 Warehouse SP ]  [ 🌊 Lakehouse MV ]               │
