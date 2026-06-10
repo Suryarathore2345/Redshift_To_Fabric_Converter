@@ -1,49 +1,39 @@
 """
-Table DDL Generator  (v3 — inline warning comments)
+Table DDL Generator  (v4 — header-only warnings, view-style)
 
-What changed vs v2
-──────────────────
-FEATURE: Inline SQL comments on every column/line that has a warning.
+Output pattern mirrors the view transformer:
+  • A rich ══ header block lists every warning in full — code, message, suggestion.
+  • The CREATE TABLE body is clean SQL with zero inline comments.
+  • IDENTITY is stripped (Fabric Warehouse does not support it in DDL).
+  • DEFAULT is stripped (already removed at parse time with a warning).
 
-Before:
-    [geometry] VARCHAR(MAX),
+Header format:
+    -- ══════════════════════════════════════════════════════════════════
+    -- TABLE   : bi_st_detail.student_login
+    -- Target  : ${schema}.student_login
+    -- Status  : ⚠️  PARTIAL  |  Confidence: 80%
+    -- Warnings: 3
+    --   ⚠ IDENTITY_STRIPPED: Column 'login_date_dw_id': IDENTITY(1,1) removed ...
+    --   💡 Replace with surrogate key from your pipeline.
+    --   ⚠ DEFAULT_CONSTRAINT_STRIPPED: Column 'outside_school_flag': DEFAULT 'False' removed ...
+    --   💡 Apply defaults in your ETL layer.
+    --   ⚠ TIMEZONE_STRIPPED: Column 'inserted_at': TIMESTAMP WITH TIME ZONE → DATETIME2(6) ...
+    --   💡 Ensure all timestamps are stored in UTC before migration.
+    -- ══════════════════════════════════════════════════════════════════
 
-After:
-    [geometry] VARCHAR(MAX),          -- ⚠ REVIEW: GEOMETRY type unsupported in Fabric.
-                                      --   Mapped to VARCHAR(MAX) as WKT string.
-                                      --   💡 Spatial queries will NOT work. Consider Lakehouse.
-
-Comment anatomy
-───────────────
-    <column_def>,   -- ⚠ REVIEW: <short one-line summary>   [for WARNING level]
-                    --   <detail line 1>
-                    --   💡 <suggestion>
-
-    <column_def>,   -- ❌ MANUAL: <short summary>            [for ERROR level]
-                    --   <detail>
-                    --   💡 <suggestion>
-
-    <column_def>,   -- ℹ TYPE MAPPED: BOOLEAN → BIT          [for AUTO/INFO mappings]
-
-Header block also carries table-level warnings (INTERLEAVED SORTKEY,
-TIMEZONE_STRIPPED at table level, etc.) as block comments before the
-CREATE TABLE line.
-
-Object-header block
-────────────────────
-Every generated object now gets a rich comment header:
-
-    -- ════════════════════════════════════════════
-    -- TABLE: bi_alefdw.map_polygons
-    -- Target: ${schema}.map_polygons
-    -- Status: PARTIAL  |  Confidence: 75%
-    -- Warnings: 2  (see inline ⚠ markers below)
-    -- ════════════════════════════════════════════
+    IF OBJECT_ID('${schema}.student_login', 'U') IS NULL
+    BEGIN
+        CREATE TABLE ${schema}.student_login (
+            login_date_dw_id BIGINT,
+            student_dw_id    BIGINT,
+            ...
+        );
+    END;
 """
 from __future__ import annotations
 
 import time
-from textwrap import wrap
+from textwrap import wrap as _wrap
 
 from app.core.models import (
     ColumnIR,
@@ -59,39 +49,14 @@ from app.logging.logger import get_logger
 
 log = get_logger("table_generator")
 
-_INDENT     = "    "     # 4-space indent  (one level)
-_COL_INDENT = "        " # 8-space indent  (column lines inside CREATE TABLE)
-_COMMENT_WRAP = 72       # max chars for wrapped comment detail lines
+_INDENT     = "    "      # 4-space indent (one level)
+_COL_INDENT = "        "  # 8-space indent (columns inside CREATE TABLE)
 
-
-# ── Warning display config ────────────────────────────────────────────────────
-#
-# Maps warning codes → (icon, short label) used in inline comments.
-# Any code not listed falls back to the generic ⚠ REVIEW label.
-
-_WARNING_LABELS: dict[str, tuple[str, str]] = {
-    # Type mapping warnings
-    "DATATYPE_GEOMETRY":        ("⚠",  "UNSUPPORTED TYPE"),
-    "DATATYPE_GEOGRAPHY":       ("⚠",  "UNSUPPORTED TYPE"),
-    "DATATYPE_SUPER":           ("⚠",  "UNSUPPORTED TYPE"),
-    "DATATYPE_VARBYTE":         ("⚠",  "TYPE MAPPED"),
-    "DATATYPE_HLLSKETCH":       ("❌", "MANUAL REVIEW"),
-    "DATATYPE_TEXT":            ("ℹ",  "TYPE MAPPED"),
-    "TIMEZONE_STRIPPED":        ("⚠",  "TZ INFO LOST"),
-    "UNKNOWN_DATATYPE":         ("⚠",  "UNKNOWN TYPE"),
-    # Column-level
-    "IDENTITY_COLUMN":          ("⚠",  "VERIFY IDENTITY"),
-    "DEFAULT_CONSTRAINT_STRIPPED": ("ℹ", "DEFAULT STRIPPED"),
-    # Table-level
-    "INTERLEAVED_SORTKEY":      ("ℹ",  "CLAUSE STRIPPED"),
-    # Validator residuals
-    "RESIDUAL_GEOMETRY_TYPE":   ("⚠",  "UNSUPPORTED TYPE"),
-    "RESIDUAL_BOOLEAN_TYPE":    ("⚠",  "TYPE NOT MAPPED"),
-    # Generic fallback (applied in _inline_comment if code not found above)
-    "__DEFAULT_WARN__":         ("⚠",  "REVIEW"),
-    "__DEFAULT_ERROR__":        ("❌", "MANUAL REVIEW"),
-    "__DEFAULT_INFO__":         ("ℹ",  "INFO"),
-}
+# Header wrapping
+_WRAP_WIDTH  = 100
+_PREFIX_WARN = "--   "       # 5 chars
+_PREFIX_CONT = "--      "    # 7 chars — continuation indent
+_PREFIX_SUGG = "--   💡 "
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -99,18 +64,20 @@ _WARNING_LABELS: dict[str, tuple[str, str]] = {
 
 def generate_table(ir: TableIR, source_sql: str = "", schema_mode: str = "dynamic") -> ConversionResult:
     """
-    Convert a TableIR into a Fabric T-SQL CREATE TABLE block
-    with inline warning comments on every affected line.
+    Convert a TableIR into a Fabric T-SQL CREATE TABLE block.
+
+    All warnings are listed in full in the header block above the DDL.
+    The CREATE TABLE body is pure SQL — no inline comments.
 
     Args:
         ir:          Parsed TableIR.
-        source_sql:  Original raw SQL.
-        schema_mode: 'dynamic' = parameterised ${...} placeholders (default),
-                     'hardcoded' = keep original schema names as-is.
+        source_sql:  Original raw SQL (stored for reference).
+        schema_mode: 'dynamic'   → parameterised ${flyway} placeholders (default)
+                     'hardcoded' → keep original schema name as-is.
     """
     t0 = time.perf_counter()
 
-    # Resolve schema based on mode
+    # ── Resolve output schema ────────────────────────────────────────────
     if schema_mode == "hardcoded":
         schema_str = ir.schema if ir.schema else "dbo"
     else:
@@ -118,33 +85,23 @@ def generate_table(ir: TableIR, source_sql: str = "", schema_mode: str = "dynami
 
     full_name = f"{schema_str}.{ir.name}"
 
-    all_warnings: list[ConversionWarning] = list(ir.warnings)
     applied_rules: list[str] = []
-    lines: list[str] = []
 
-    # ── 1. Object header block ───────────────────────────────────────────
-    # Computed after column pass; placeholder inserted after columns are done.
-    # We build columns first so we know the final warning count.
-
-    # ── 2. Build column lines ────────────────────────────────────────────
+    # ── Build column definitions (pure SQL, no comments) ────────────────
+    all_warnings: list[ConversionWarning] = list(ir.warnings)
     col_lines: list[str] = []
     num_cols = len(ir.columns)
+
     for idx, col in enumerate(ir.columns):
         col_def = _render_column(col, applied_rules)
         all_warnings.extend(col.warnings)
         is_last = (idx == num_cols - 1)
-        # Comma goes ON the column definition line (before any comment lines)
-        # so that comment lines never carry a trailing comma
-        col_def_with_comma = col_def if is_last else col_def + ","
+        trailing = "" if is_last else ","
+        col_lines.append(f"{_COL_INDENT}{col_def}{trailing}")
 
-        if col.warnings:
-            col_lines.append(_annotate_column_line(col_def_with_comma, col.warnings))
-        else:
-            col_lines.append(f"{_COL_INDENT}{col_def_with_comma}")
-
-    # ── 3. Determine status & confidence ────────────────────────────────
-    has_errors  = any(w.level == WarningLevel.ERROR   for w in all_warnings)
-    has_warns   = any(w.level == WarningLevel.WARNING for w in all_warnings)
+    # ── Determine status & confidence ────────────────────────────────────
+    has_errors = any(w.level == WarningLevel.ERROR   for w in all_warnings)
+    has_warns  = any(w.level == WarningLevel.WARNING for w in all_warnings)
 
     if has_errors:
         status     = ConversionStatus.MANUAL_REVIEW
@@ -156,46 +113,38 @@ def generate_table(ir: TableIR, source_sql: str = "", schema_mode: str = "dynami
         status     = ConversionStatus.HIGH_CONFIDENCE
         confidence = 1.0
 
-    # ── 4. Object header (now we know warning count & status) ────────────
-    header = _object_header(
-        source_name=f"{ir.schema}.{ir.name}",
-        target_name=full_name,
-        status=status,
-        confidence=confidence,
-        warnings=all_warnings,
+    # ── Build output ─────────────────────────────────────────────────────
+    lines: list[str] = []
+
+    # Header block (all warnings in full, view-style)
+    lines.extend(
+        _table_header(
+            source_name=f"{ir.schema}.{ir.name}",
+            target_name=full_name,
+            status=status,
+            confidence=confidence,
+            warnings=all_warnings,
+        )
     )
-    lines.extend(header)
 
-    # ── 5. Table-level warning block (e.g. INTERLEAVED_SORTKEY) ─────────
-    table_level_warns = [w for w in ir.warnings]   # ir.warnings = table-level only
-    if table_level_warns:
-        lines.append(f"-- {'─' * 60}")
-        lines.append("-- ⚡ TABLE-LEVEL CONVERSION NOTES:")
-        for w in table_level_warns:
-            icon, label = _get_label(w)
-            lines.append(f"--   {icon} {label}: {w.message}")
-            if w.suggestion:
-                lines.append(f"--   💡 {w.suggestion}")
-        lines.append(f"-- {'─' * 60}")
-
-    # ── 6. Idempotent CREATE TABLE wrapper ───────────────────────────────
+    # Idempotent CREATE TABLE
     lines.append(f"IF OBJECT_ID('{full_name}', 'U') IS NULL")
     lines.append("BEGIN")
     lines.append(f"{_INDENT}CREATE TABLE {full_name} (")
-    lines.append("\n".join(col_lines))
+    lines.extend(col_lines)
     lines.append(f"{_INDENT});")
     lines.append("END;")
 
     output_sql = "\n".join(lines)
 
-    # ── 7. Applied rules ─────────────────────────────────────────────────
+    # ── Applied rules bookkeeping ────────────────────────────────────────
     if ir.distkey or ir.diststyle:
         applied_rules.append("STRIP_DISTKEY_DISTSTYLE")
     if ir.sortkeys:
         applied_rules.append("STRIP_SORTKEY")
     applied_rules.append("IDEMPOTENT_CREATE_TABLE")
     applied_rules.append("SCHEMA_PARAMETERISATION")
-    applied_rules.append("INLINE_WARNING_COMMENTS")
+    applied_rules.append("HEADER_BLOCK_WARNINGS")
 
     elapsed_ms = (time.perf_counter() - t0) * 1000
 
@@ -218,104 +167,38 @@ def generate_table(ir: TableIR, source_sql: str = "", schema_mode: str = "dynami
     )
 
 
-# ── Column rendering ──────────────────────────────────────────────────────────
+# ── Column rendering (pure SQL — no comments) ─────────────────────────────────
 
 
 def _render_column(col: ColumnIR, applied_rules: list[str]) -> str:
-    """Render a single column definition (without indentation or comments)."""
-    # Name — bracket-quote if reserved word or contains spaces
+    """
+    Render a single column definition as clean SQL.
+
+    Rules:
+      • Bracket-quote names that are T-SQL reserved words or contain spaces.
+      • IDENTITY is NOT emitted — Fabric Warehouse does not support it in DDL.
+      • DEFAULT is NOT emitted — Fabric Warehouse does not support DEFAULT
+        constraints in CREATE TABLE (already stripped at parse time).
+    """
     if col.contains_spaces or col.is_reserved_word:
         col_name = f"[{col.name}]"
         applied_rules.append("BRACKET_QUOTE_IDENTIFIER")
     else:
         col_name = col.name
 
-    fabric_type    = col.fabric_type or col.original_type.upper()
-    null_clause    = "" if col.is_nullable else " NOT NULL"
-
-    # IDENTITY: emit Fabric-compatible IDENTITY(1,1) syntax
-    identity_clause = " IDENTITY(1,1)" if col.is_identity else ""
-
-    # DEFAULT: NOT emitted — Fabric Warehouse does not support DEFAULT constraints.
-    # The parser already strips default_value and emits a warning for each.
+    fabric_type = col.fabric_type or col.original_type.upper()
+    null_clause = "" if col.is_nullable else " NOT NULL"
 
     if col.encode:
         applied_rules.append(f"STRIP_ENCODE_{col.encode}")
 
-    return f"{col_name} {fabric_type}{identity_clause}{null_clause}"
+    return f"{col_name} {fabric_type}{null_clause}"
 
 
-def _annotate_column_line(col_def: str, warnings: list[ConversionWarning]) -> str:
-    """
-    Attach inline SQL warning comments to a column definition line.
-
-    Design rules:
-      - The first warning label goes on the SAME line as the column def,
-        right-aligned at column 64 for readability.
-      - All warning messages are written in FULL — no truncation ever.
-      - Long messages are wrapped onto continuation comment lines.
-      - Suggestion lines are prefixed with 💡.
-      - Additional warnings (if a column has >1) each get their own block.
-
-    Example output:
-        [geometry] VARCHAR(MAX),                -- ⚠ UNSUPPORTED TYPE: Redshift GEOMETRY type is
-                                                --   unsupported in Fabric Warehouse. Mapped to
-                                                --   VARCHAR(MAX) as WKT string.
-                                                --   💡 Spatial queries will NOT work. Consider
-                                                --   Lakehouse for geometry data.
-    """
-    # Column comment alignment — pad col def to this width before the --
-    ALIGN_COL   = 64
-    # Comment continuation indent (must match ALIGN_COL + "-- " width)
-    CONT_INDENT = " " * ALIGN_COL + "--   "
-    SUGG_INDENT = " " * ALIGN_COL + "--   💡 "
-    NEXT_INDENT = " " * ALIGN_COL + "--   "
-    WRAP_WIDTH  = 100   # total line width before wrapping comment text
-
-    result_lines: list[str] = []
-
-    for i, w in enumerate(warnings):
-        icon, label = _get_label(w)
-        full_msg    = w.message.strip()
-        full_sugg   = w.suggestion.strip() if w.suggestion else ""
-
-        if i == 0:
-            # ── First warning: same line as column def ────────────────
-            base_line = f"{_COL_INDENT}{col_def}"
-            padding   = max(1, ALIGN_COL - len(base_line))
-            # First line of the comment
-            comment_prefix = f"{' ' * padding}-- {icon} {label}: "
-            available = WRAP_WIDTH - ALIGN_COL - len(comment_prefix.lstrip())
-
-            # Wrap full message — never truncate
-            msg_lines = wrap(full_msg, width=max(40, available)) if full_msg else [""]
-            result_lines.append(f"{base_line}{comment_prefix}{msg_lines[0]}")
-            for cont in msg_lines[1:]:
-                result_lines.append(f"{CONT_INDENT}{cont}")
-        else:
-            # ── Additional warnings: their own comment block ───────────
-            comment_prefix = f"{' ' * ALIGN_COL}-- {icon} {label}: "
-            available = WRAP_WIDTH - ALIGN_COL - len(comment_prefix.lstrip())
-            msg_lines = wrap(full_msg, width=max(40, available)) if full_msg else [""]
-            result_lines.append(f"{comment_prefix}{msg_lines[0]}")
-            for cont in msg_lines[1:]:
-                result_lines.append(f"{CONT_INDENT}{cont}")
-
-        # ── Suggestion (always full text, wrapped) ────────────────────
-        if full_sugg and full_sugg != full_msg:
-            sugg_available = WRAP_WIDTH - ALIGN_COL - len("--   💡 ")
-            sugg_lines = wrap(full_sugg, width=max(40, sugg_available))
-            result_lines.append(f"{' ' * ALIGN_COL}--   💡 {sugg_lines[0]}")
-            for cont in sugg_lines[1:]:
-                result_lines.append(f"{NEXT_INDENT}{cont}")
-
-    return "\n".join(result_lines)
+# ── Header block (view-style: all warnings listed in full above the DDL) ──────
 
 
-# ── Object header ─────────────────────────────────────────────────────────────
-
-
-def _object_header(
+def _table_header(
     source_name: str,
     target_name: str,
     status: ConversionStatus,
@@ -323,15 +206,23 @@ def _object_header(
     warnings: list[ConversionWarning],
 ) -> list[str]:
     """
-    Generate the rich comment block that precedes each CREATE TABLE.
+    Build the rich ══ header block that precedes every CREATE TABLE.
+
+    Matches the view transformer's _view_header format exactly so that
+    tables and views look identical in the output file.
 
     Example:
-        -- ════════════════════════════════════════════════════════════════
-        -- TABLE  : bi_alefdw.map_polygons
-        -- Target : ${schema}.map_polygons
-        -- Status : PARTIAL  |  Confidence: 80%
-        -- Warnings: 1  ← see ⚠ markers inline on affected columns
-        -- ════════════════════════════════════════════════════════════════
+        -- ══════════════════════════════════════════════════════════════════
+        -- TABLE   : bi_st_detail.student_login
+        -- Target  : ${schema}.student_login
+        -- Status  : ⚠️  PARTIAL  |  Confidence: 80%
+        -- Warnings: 3
+        --   ⚠ IDENTITY_STRIPPED: Column 'login_date_dw_id': IDENTITY(1,1) removed.
+        --      Fabric Warehouse does not support IDENTITY in CREATE TABLE DDL.
+        --   💡 Replace with surrogate key from your ingestion pipeline.
+        --   ⚠ DEFAULT_CONSTRAINT_STRIPPED: Column 'outside_school_flag': DEFAULT removed.
+        --   ...
+        -- ══════════════════════════════════════════════════════════════════
     """
     status_icon = {
         ConversionStatus.HIGH_CONFIDENCE: "✅",
@@ -341,38 +232,37 @@ def _object_header(
         ConversionStatus.UNSUPPORTED:     "🚫",
     }.get(status, "❓")
 
+    border     = "═" * 66
     warn_count = len(warnings)
-    warn_note  = (
-        f"{warn_count}  ← see ⚠ markers inline on affected columns/lines"
-        if warn_count > 0 else "0  ← clean conversion"
-    )
 
-    border = "═" * 66
-    return [
+    lines = [
         f"-- {border}",
-        f"-- TABLE  : {source_name}",
-        f"-- Target : {target_name}",
-        f"-- Status : {status_icon} {status.value}  |  Confidence: {confidence:.0%}",
-        f"-- Warnings: {warn_note}",
-        f"-- {border}",
+        f"-- TABLE   : {source_name}",
+        f"-- Target  : {target_name}",
+        f"-- Status  : {status_icon} {status.value}  |  Confidence: {confidence:.0%}",
+        f"-- Warnings: {warn_count}",
     ]
 
+    for w in warnings:
+        icon = "❌" if w.level == WarningLevel.ERROR else "⚠"
+        first_line = f"{icon} {w.code}: {w.message}"
+        wrapped = _wrap(
+            first_line,
+            width=_WRAP_WIDTH,
+            initial_indent=_PREFIX_WARN,
+            subsequent_indent=_PREFIX_CONT,
+        )
+        lines.extend(wrapped)
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+        if w.suggestion and w.suggestion.strip() and w.suggestion != w.message:
+            sugg_wrapped = _wrap(
+                w.suggestion,
+                width=_WRAP_WIDTH,
+                initial_indent=_PREFIX_SUGG,
+                subsequent_indent=_PREFIX_CONT,
+            )
+            lines.extend(sugg_wrapped)
 
-
-def _get_label(w: ConversionWarning) -> tuple[str, str]:
-    """Return (icon, label) for a warning, using the warning code lookup table."""
-    if w.code in _WARNING_LABELS:
-        return _WARNING_LABELS[w.code]
-    # Fallback by level
-    if w.level == WarningLevel.ERROR:
-        return _WARNING_LABELS["__DEFAULT_ERROR__"]
-    if w.level == WarningLevel.WARNING:
-        return _WARNING_LABELS["__DEFAULT_WARN__"]
-    return _WARNING_LABELS["__DEFAULT_INFO__"]
-
-
-def _truncate(text: str, max_len: int) -> str:
-    """Truncate text with ellipsis if longer than max_len."""
-    return text if len(text) <= max_len else text[:max_len - 1] + "…"
+    lines.append(f"-- {border}")
+    lines.append("")   # blank line before DDL
+    return lines
