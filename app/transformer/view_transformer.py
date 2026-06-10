@@ -315,11 +315,11 @@ def _transform_schema_refs(sql: str) -> tuple[str, list[ConversionWarning]]:
     Auto-generation (no config needed for new schemas):
       sales.orders    → ${rs_sales}.orders
       master.customer → ${rs_master}.customer
-      bi_alefdw.t     → ${rs_bi_alefdw}.t
+      bi_st_detail.t     → ${rs_bi_st_detail}.t
 
     Override via settings.schema_placeholder_map_overrides when dev/prod
     should share the same placeholder:
-      bi_alefdw_dev → ${rs_bi_alefdw}  (same as prod)
+      bi_st_detail_dev → ${rs_bi_st_detail}  (same as prod)
     """
     warnings: list[ConversionWarning] = []
     result = sql
@@ -328,7 +328,7 @@ def _transform_schema_refs(sql: str) -> tuple[str, list[ConversionWarning]]:
     found_schemas = _extract_schemas_from_sql(result)
 
     # Step 2 — replace each, longest name first to avoid partial matches
-    # (bi_alefdw_dev must be replaced before bi_alefdw)
+    # (bi_st_detail_dev must be replaced before bi_st_detail)
     for schema in sorted(found_schemas, key=len, reverse=True):
         placeholder = settings.get_read_placeholder(schema)
         pattern = re.compile(rf'\b{re.escape(schema)}\.', re.IGNORECASE)
@@ -343,8 +343,8 @@ def _strip_table_name_suffixes(sql: str) -> tuple[str, list[ConversionWarning]]:
     Strip _mv and _view suffixes from table references in SQL bodies.
 
     Example:
-      bi_alefdw.students_lesson_progress_mv  → ${rs_bi_alefdw}.students_lesson_progress
-      bi_alefdw.bi_active_schools_dim_mv     → ${rs_bi_alefdw}.bi_active_schools_dim
+      bi_st_detail.students_lesson_progress_mv  → ${rs_bi_st_detail}.students_lesson_progress
+      bi_st_detail.bi_active_schools_dim_mv     → ${rs_bi_st_detail}.bi_active_schools_dim
 
     This matches the reference repo pattern where Redshift materialised views
     are mapped to plain Fabric tables without suffixes.
@@ -1990,8 +1990,8 @@ def _view_header(
 
     Example:
         -- ══════════════════════════════════════════════════════════════════
-        -- VIEW    : bi_alefdw.v_student_login_summary
-        -- Target  : ${os_bi_alefdw}.v_student_login_summary
+        -- VIEW    : bi_st_detail.v_student_login_summary
+        -- Target  : ${os_bi_st_detail}.v_student_login_summary
         -- Status  : ⚠️  PARTIAL  |  Confidence: 90%
         -- Warnings: 1  <- see ⚠ markers in the report
         --   ⚠ MD5_FUNCTION : md5() is not native in Fabric Warehouse.
