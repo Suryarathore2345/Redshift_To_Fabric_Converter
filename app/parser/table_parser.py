@@ -347,21 +347,22 @@ def _parse_single_column(raw: str) -> Optional[ColumnIR]:
     ident_m = re.search(r"\bIDENTITY\s*\([^)]*\)", type_str, re.IGNORECASE)
     if ident_m:
         is_identity = True
-        # Extract the original seed/increment from the Redshift IDENTITY(seed, increment)
         ident_args = re.search(r"\bIDENTITY\s*\(([^)]*)\)", type_str, re.IGNORECASE)
         orig_args = ident_args.group(1).strip() if ident_args else "1,1"
         warnings.append(ConversionWarning(
             level=WarningLevel.WARNING,
-            code="IDENTITY_COLUMN",
+            code="IDENTITY_STRIPPED",
             message=(
-                f"Column '{col_name}': IDENTITY({orig_args}) → emitted as IDENTITY(1,1). "
-                "Fabric Warehouse supports IDENTITY(seed, increment) on INT/BIGINT columns. "
-                "Verify seed/increment values match Redshift originals if they differ from 1,1."
+                f"Column '{col_name}': IDENTITY({orig_args}) removed. "
+                "Fabric Warehouse Data Warehouse does not support the IDENTITY constraint "
+                "in CREATE TABLE DDL. Use a SEQUENCE or handle surrogate key generation "
+                "in your pipeline/ETL instead."
             ),
             suggestion=(
-                "If your Redshift IDENTITY used a different seed/step, update "
-                "IDENTITY(1,1) in the output DDL accordingly."
+                "Replace IDENTITY with an explicit surrogate key populated via your "
+                "ingestion pipeline, or use ROW_NUMBER() in a CTAS pattern."
             ),
+            original_fragment=ident_m.group(0),
         ))
         type_str = type_str[: ident_m.start()].strip()
 
