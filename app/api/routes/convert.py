@@ -63,6 +63,15 @@ def _r(r: ConversionResult) -> ConversionResultSchema:
 
 
 def _build_response(batch, generated: dict) -> BatchSummarySchema:
+    # Return paths relative to settings.output_dir so the frontend can pass
+    # them directly to GET /convert/download/{relpath} without any path parsing.
+    def _rel(p) -> str:
+        from pathlib import Path
+        try:
+            return str(Path(p).relative_to(settings.output_dir))
+        except ValueError:
+            return str(p)  # fallback: return as-is if outside output_dir
+
     return BatchSummarySchema(
         source_filename=batch.source_filename,
         total_objects=batch.total_objects,
@@ -74,7 +83,7 @@ def _build_response(batch, generated: dict) -> BatchSummarySchema:
         total_time_ms=round(batch.total_time_ms, 1),
         tables=[_r(r) for r in batch.table_results],
         views=[_r(r) for r in batch.view_results],
-        output_files={k: str(v) for k, v in generated.items()},
+        output_files={k: _rel(v) for k, v in generated.items()},
     )
 
 
