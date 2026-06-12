@@ -1130,33 +1130,22 @@ function renderDownloads(data) {
     </button>`;
 }
 
-async function downloadFile(serverPath, suggestedName) {
+async function downloadFile(relPath, suggestedName) {
+  // relPath is already relative to the backend output root —
+  // e.g. "20260612_174319_abc/reports/conversion_report.md"
+  // Just forward it straight to the download endpoint.
   try {
-    // Normalise to forward-slashes so the regex works on Windows paths too.
-    const normalised = serverPath.replace(/\\/g, '/');
-
-    // The backend download endpoint is rooted at data/outputs/.
-    // Report files now live under data/outputs/<job>/reports/ so this
-    // single split covers SQL files, combined output, AND reports.
-    const marker = '/data/outputs/';
-    const idx = normalised.indexOf(marker);
-    if (idx === -1) {
-      // Path doesn't contain the expected anchor - fall back to memory.
-      downloadAllFromMemory(suggestedName);
-      return;
-    }
-    const relPath = normalised.slice(idx + marker.length);
-    const res = await fetch(`${API_BASE}/api/v1/convert/download/${relPath}`);
-    if (!res.ok) throw new Error(`Download failed: ${res.status}`);
+    // Normalise backslashes (Windows server paths) to forward-slashes.
+    const cleanPath = relPath.replace(/\\/g, '/');
+    const res = await fetch(`${API_BASE}/api/v1/convert/download/${cleanPath}`);
+    if (!res.ok) throw new Error(`Server returned ${res.status}`);
     const blob = await res.blob();
     triggerDownload(blob, suggestedName);
     showToast(`⬇ Downloaded ${suggestedName}`, 'success');
   } catch (err) {
     console.warn('downloadFile error:', err);
-    // For report downloads the memory fallback is not meaningful
-    // (it only contains SQL), so show an error toast instead.
     if (suggestedName && suggestedName.endsWith('.md')) {
-      showToast('Report download failed - try again after conversion.', 'error');
+      showToast('Report download failed — try re-running the conversion.', 'error');
     } else {
       downloadAllFromMemory(suggestedName);
     }
