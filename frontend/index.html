@@ -1132,22 +1132,34 @@ function renderDownloads(data) {
 
 async function downloadFile(serverPath, suggestedName) {
   try {
-    // Extract relative path for download endpoint
-    const parts = serverPath.split(/[\/\\]data[\/\\]outputs[\/\\]/);
-    if (parts.length < 2) {
-      // Fallback: download from content
+    // Normalise to forward-slashes so the regex works on Windows paths too.
+    const normalised = serverPath.replace(/\\/g, '/');
+
+    // The backend download endpoint is rooted at data/outputs/.
+    // Report files now live under data/outputs/<job>/reports/ so this
+    // single split covers SQL files, combined output, AND reports.
+    const marker = '/data/outputs/';
+    const idx = normalised.indexOf(marker);
+    if (idx === -1) {
+      // Path doesn't contain the expected anchor - fall back to memory.
       downloadAllFromMemory(suggestedName);
       return;
     }
-    const relPath = parts[1];
+    const relPath = normalised.slice(idx + marker.length);
     const res = await fetch(`${API_BASE}/api/v1/convert/download/${relPath}`);
-    if (!res.ok) throw new Error('Download failed');
+    if (!res.ok) throw new Error(`Download failed: ${res.status}`);
     const blob = await res.blob();
     triggerDownload(blob, suggestedName);
     showToast(`⬇ Downloaded ${suggestedName}`, 'success');
-  } catch {
-    // Fallback: build from in-memory data
-    downloadAllFromMemory(suggestedName);
+  } catch (err) {
+    console.warn('downloadFile error:', err);
+    // For report downloads the memory fallback is not meaningful
+    // (it only contains SQL), so show an error toast instead.
+    if (suggestedName && suggestedName.endsWith('.md')) {
+      showToast('Report download failed - try again after conversion.', 'error');
+    } else {
+      downloadAllFromMemory(suggestedName);
+    }
   }
 }
 
