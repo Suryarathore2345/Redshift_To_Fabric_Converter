@@ -46,13 +46,19 @@ def write_outputs(batch: BatchConversionResult, job_id: str | None = None) -> di
     job_name = f"{ts}_{job_id}"
 
     out_base = settings.output_dir / job_name
-    rep_base = settings.reports_dir / job_name
+    # Reports now live INSIDE the outputs tree so the single download
+    # endpoint (which is rooted at settings.output_dir) can serve them.
+    rep_base = out_base / "reports"
 
     out_base.mkdir(parents=True, exist_ok=True)
     (out_base / "tables").mkdir(exist_ok=True)
     (out_base / "views").mkdir(exist_ok=True)
     (out_base / "combined").mkdir(exist_ok=True)
-    rep_base.mkdir(parents=True, exist_ok=True)
+    rep_base.mkdir(exist_ok=True)
+
+    # Also mirror to the legacy reports_dir for any external tooling.
+    legacy_rep = settings.reports_dir / job_name
+    legacy_rep.mkdir(parents=True, exist_ok=True)
 
     generated: dict[str, Path] = {}
 
@@ -82,6 +88,18 @@ def write_outputs(batch: BatchConversionResult, job_id: str | None = None) -> di
     report_json_path = rep_base / "conversion_summary.json"
     _write_json_summary(report_json_path, batch, job_name)
     generated["report_json"] = report_json_path
+
+    # Mirror reports to legacy location (keeps backward-compat with any
+    # external monitoring that reads settings.reports_dir directly).
+    try:
+        (legacy_rep / "conversion_report.md").write_text(
+            report_md_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (legacy_rep / "conversion_summary.json").write_text(
+            report_json_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    except Exception:
+        pass  # Legacy mirror is best-effort only
 
     batch.output_filename = str(combined_path)
     batch.report_filename = str(report_md_path)
