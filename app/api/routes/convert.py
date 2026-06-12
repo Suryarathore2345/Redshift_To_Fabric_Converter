@@ -176,17 +176,33 @@ async def validate_sql_endpoint(request: ValidateRequest) -> ValidateResponse:
 
 @router.get(
     "/download/{filename:path}",
-    summary="Download a generated output SQL file",
+    summary="Download a generated output file (SQL, Markdown report, or JSON summary)",
 )
 async def download_output(filename: str):
     """
-    Download a previously generated conversion output file by its relative path.
+    Download a previously generated output file by its path relative to
+    the outputs root (data/outputs/).
+
+    Covers:
+      - <job>/tables/converted_tables.sql
+      - <job>/views/converted_views.sql
+      - <job>/combined/all_converted.sql
+      - <job>/reports/conversion_report.md      <- report (was broken before)
+      - <job>/reports/conversion_summary.json
     """
     target = settings.output_dir / filename
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {filename}")
+
+    suffix = target.suffix.lower()
+    media_type = {
+        ".sql":  "text/plain",
+        ".md":   "text/markdown",
+        ".json": "application/json",
+    }.get(suffix, "text/plain")
+
     return FileResponse(
         path=str(target),
-        media_type="text/plain",
+        media_type=media_type,
         filename=target.name,
     )
